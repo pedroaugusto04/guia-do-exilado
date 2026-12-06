@@ -20,11 +20,22 @@ function runCallback(name, ...)
 	end
 end
 
+local utf8_fallback
 local l_require = require
 function require(name)
 	-- The headless worker does not use PoB's update/network UI.
 	if name == "lcurl.safe" then
 		return
+	end
+	-- On Linux/macOS without a native lua-utf8.so, fall back to the pure-Lua shim.
+	if name == "lua-utf8" then
+		local ok, mod = pcall(l_require, name)
+		if ok and mod then
+			return mod
+		end
+		assert(POE2VALUE_UTF8_FALLBACK, "POE2VALUE_UTF8_FALLBACK is required")
+		utf8_fallback = utf8_fallback or dofile(POE2VALUE_UTF8_FALLBACK)
+		return utf8_fallback
 	end
 	return l_require(name)
 end

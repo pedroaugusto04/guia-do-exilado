@@ -2,11 +2,15 @@
 // Run: npm run test:worker
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
+import path from 'node:path';
 
 const require = createRequire(import.meta.url);
 const { PobWorker } = require('../main/src/pob/pob-worker.cjs');
+const { resolveSystemLuaCandidates, validatePobPath } = require('../main/src/pob/pob-discovery.cjs');
+const { LuaHost } = require('../main/src/pob/lua-host.cjs');
 
 let checked = 0;
 let errors = 0;
@@ -56,6 +60,55 @@ await test('a host that really crashes still fails its request', async () => {
   assert.equal(res.code, 'WORKER_UNHEALTHY');
   stopIdle(w);
 });
+
+await test('resolveSystemLuaCandidates returns platform LuaJIT candidates and respects POB2_LUA_LIB', async () => {
+  assert.deepEqual(resolveSystemLuaCandidates({}, 'linux'), ['libluajit-5.1.so.2', 'libluajit-5.1.so']);
+  assert.deepEqual(resolveSystemLuaCandidates({}, 'darwin'), ['libluajit-5.1.dylib']);
+  assert.deepEqual(resolveSystemLuaCandidates({ POB2_LUA_LIB: '/custom/libluajit.so' }, 'linux'), [
+    '/custom/libluajit.so',
+    'libluajit-5.1.so.2',
+    'libluajit-5.1.so',
+  ]);
+  assert.deepEqual(resolveSystemLuaCandidates({ POB2_LUA_LIB: 'libluajit-5.1.so.2' }, 'linux'), [
+    'libluajit-5.1.so.2',
+    'libluajit-5.1.so',
+  ]);
+});
+
+await test('validatePobPath only requires lua51.dll on Windows', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gde-pob-val-'));
+  try {
+    for (const rel of ['Launch.lua', 'Modules/Main.lua', 'Modules/Build.lua', 'Data/ModItem.lua', 'lua/xml.lua']) {
+      const full = path.join(tmpDir, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, '-- stub\n');
+    }
+    const res = validatePobPath(tmpDir);
+    if (process.platform === 'win32') {
+      assert.equal(res.valid, false);
+      assert.ok(res.details?.missing?.includes('lua51.dll'));
+    } else {
+      assert.equal(res.valid, true);
+      assert.ok(res.luaLib);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+if (process.env.POB2_PATH) {
+  await test('LuaHost boots and answers ping with configured POB2_PATH', async () => {
+    const host = new LuaHost(process.env.POB2_PATH);
+    try {
+      host.boot();
+      const res = host.dispatchBridge('ping', {});
+      assert.equal(res.pong, true);
+      assert.equal(res.healthy, true);
+    } finally {
+      host.close();
+    }
+  });
+}
 
 console.log(errors ? `\n${errors} de ${checked} testes falharam.` : `motor do PoB2: ${checked} testes OK`);
 process.exit(errors ? 1 : 0);

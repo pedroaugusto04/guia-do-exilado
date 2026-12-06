@@ -7,6 +7,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
+const IS_WIN32 = process.platform === 'win32';
+
 const POB_VERSION_RE = /^\d+\.\d+\.\d+(?:[A-Za-z0-9.+-]*)?$/;
 const NAME_LOOKS_LIKE_POB_RE = /path\s*of\s*building|pathofbuilding|\bpob\b|pob2|pob-?poe2/i;
 const POB2_REPO_MARKER = 'pathofbuildingcommunity/pathofbuilding-poe2/';
@@ -36,11 +38,24 @@ const LUA_FILES = [
   'bridge.lua',
   'pob_headless_wrapper.lua',
   'pob_simplegraphic.def.lua',
+  'utf8_fallback.lua',
   'worker_init.lua',
 ];
 
 function resolveLuaDir() {
   return path.join(__dirname, 'lua').replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
+}
+
+function resolveSystemLuaCandidates(env = process.env, platform = process.platform) {
+  const candidates = [];
+  const explicit = String(env.POB2_LUA_LIB || '').trim();
+  if (explicit) candidates.push(explicit);
+  if (platform === 'darwin') {
+    candidates.push('libluajit-5.1.dylib');
+  } else {
+    candidates.push('libluajit-5.1.so.2', 'libluajit-5.1.so');
+  }
+  return [...new Set(candidates)];
 }
 
 function canonicalKey(p) {
@@ -51,9 +66,11 @@ function canonicalKey(p) {
     } catch {
       /* keep resolved path */
     }
-    return path.normalize(raw).toLowerCase();
+    const norm = path.normalize(raw);
+    return IS_WIN32 ? norm.toLowerCase() : norm;
   } catch {
-    return path.normalize(String(p || '')).toLowerCase();
+    const norm = path.normalize(String(p || ''));
+    return IS_WIN32 ? norm.toLowerCase() : norm;
   }
 }
 
@@ -196,13 +213,15 @@ function resolvePobLayout(rawPath) {
 
   const primaryRuntime = ident.layout === 'source' ? path.join(pobPath, 'runtime') : pobPath;
   const altRuntime = ident.layout === 'source' ? pobPath : path.join(pobPath, 'runtime');
+  const runtimeMarker = IS_WIN32 ? 'lua51.dll' : path.join('lua', 'xml.lua');
   let runtimePath = primaryRuntime;
-  if (!isFile(path.join(primaryRuntime, 'lua51.dll')) && isFile(path.join(altRuntime, 'lua51.dll'))) {
+  if (!isFile(path.join(primaryRuntime, runtimeMarker)) && isFile(path.join(altRuntime, runtimeMarker))) {
     runtimePath = altRuntime;
   }
 
   const luaModulesPath = path.join(runtimePath, 'lua');
   const luaDll = path.join(runtimePath, 'lua51.dll');
+  const luaLib = IS_WIN32 ? luaDll : resolveSystemLuaCandidates()[0];
   return {
     pobPath,
     layout: ident.layout,
@@ -211,6 +230,7 @@ function resolvePobLayout(rawPath) {
     runtimePath,
     luaModulesPath,
     luaDll,
+    luaLib,
   };
 }
 
@@ -228,9 +248,11 @@ function validatePobPath(rawPath) {
     ['Modules/Main.lua', path.join(resolved.programPath, 'Modules', 'Main.lua'), isFile],
     ['Modules/Build.lua', path.join(resolved.programPath, 'Modules', 'Build.lua'), isFile],
     ['Data/ModItem.lua', path.join(resolved.programPath, 'Data', 'ModItem.lua'), isFile],
-    ['lua51.dll', resolved.luaDll, isFile],
     ['lua/xml.lua', path.join(resolved.luaModulesPath, 'xml.lua'), isFile],
   ];
+  if (IS_WIN32) {
+    required.push(['lua51.dll', resolved.luaDll, isFile]);
+  }
   for (const name of LUA_FILES) {
     required.push([`runtime/${name}`, path.join(luaDir, name), isFile]);
   }
@@ -242,9 +264,10 @@ function validatePobPath(rawPath) {
 
   if (missing.length > 0) {
     const looksLikePob = ['Data', 'Modules', 'Assets', 'Launch.lua'].some((d) => fs.existsSync(path.join(resolved.pobPath, d)));
+    const expectedHint = IS_WIN32 ? 'Launch.lua and lua51.dll' : 'Launch.lua';
     const message = looksLikePob
       ? `This folder looks like a Path of Building installation, but required runtime files could not be found: ${missing.join(', ')}`
-      : `Path of Building files could not be found. Choose the installation folder that contains Launch.lua and lua51.dll (missing: ${missing.join(', ')}).`;
+      : `Path of Building files could not be found. Choose the installation folder that contains ${expectedHint} (missing: ${missing.join(', ')}).`;
     return {
       valid: false,
       code: 'POB_PATH_INVALID',
@@ -281,6 +304,7 @@ function validatePobPath(rawPath) {
     runtimePath: resolved.runtimePath,
     luaModulesPath: resolved.luaModulesPath,
     luaDll: resolved.luaDll,
+    luaLib: resolved.luaLib,
   };
 }
 
@@ -450,6 +474,20 @@ function shortcutLocations(env = process.env) {
   return found;
 }
 
+function posixHomeRoots(env = process.env, includeHome = false) {
+  if (IS_WIN32) return [];
+  const home = String(env.HOME || '').trim();
+  if (!home) return [];
+  const roots = [
+    path.join(home, 'Downloads'),
+    path.join(home, 'Documents'),
+    path.join(home, 'Desktop'),
+    path.join(home, '.local', 'share'),
+  ];
+  if (includeHome) roots.splice(2, 0, home);
+  return roots;
+}
+
 function standardLocations(env = process.env) {
   const candidates = [];
   const stdName = POB_DIR_NAMES[0];
@@ -474,6 +512,7 @@ function standardLocations(env = process.env) {
       path.join(profile, 'Desktop'),
     );
   }
+  portableRoots.push(...posixHomeRoots(env, true));
   for (const v of ['OneDrive', 'OneDriveConsumer', 'OneDriveCommercial']) {
     const base = String(env[v] || '').trim();
     if (base) portableRoots.push(path.join(base, 'Documents'));
@@ -499,6 +538,7 @@ function shallowScanLocations(env = process.env, deadlineMs = Date.now() + DISCO
   if (profile) {
     roots.push(path.join(profile, 'Documents'), path.join(profile, 'Downloads'), path.join(profile, 'Desktop'));
   }
+  roots.push(...posixHomeRoots(env));
   for (const v of ['OneDrive', 'OneDriveConsumer', 'OneDriveCommercial']) {
     const base = String(env[v] || '').trim();
     if (base) roots.push(path.join(base, 'Documents'));
@@ -664,6 +704,7 @@ function detectCommonPobInstallation(savedPath = '') {
 
 module.exports = {
   resolveLuaDir,
+  resolveSystemLuaCandidates,
   detectPobIdentity,
   validatePobPath,
   discoverPobInstallations,

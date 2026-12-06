@@ -1,16 +1,19 @@
 'use strict';
 /**
  * Native Node.js + koffi LuaJIT 5.1 host running Path of Building (PoE2)
- * headlessly via the user's installed lua51.dll without any Python runtime.
+ * headlessly via lua51.dll (Windows) or system libluajit-5.1 (Linux/macOS), without any Python runtime.
  */
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const koffi = require('koffi');
-const { resolveLuaDir, validatePobPath } = require('./pob-discovery.cjs');
+const { resolveLuaDir, resolveSystemLuaCandidates, validatePobPath } = require('./pob-discovery.cjs');
 
 const LUA_MULTRET = -1;
 const LUA_GLOBALSINDEX = -10002;
+const IS_WIN32 = process.platform === 'win32';
+const CDECL = IS_WIN32 ? '__cdecl ' : '';
+const C_EXT = IS_WIN32 ? 'dll' : process.platform === 'darwin' ? 'dylib' : 'so';
 
 class PobError extends Error {
   constructor(code, message, details = null) {
@@ -44,7 +47,7 @@ function luaQuote(s) {
 function createLuaCFunctionProto() {
   if (createLuaCFunctionProto._cached) return createLuaCFunctionProto._cached;
   try {
-    createLuaCFunctionProto._cached = koffi.proto('int __cdecl LuaCFunction(void* L)');
+    createLuaCFunctionProto._cached = koffi.proto(`int ${CDECL}LuaCFunction(void* L)`);
   } catch {
     createLuaCFunctionProto._cached = 'LuaCFunction';
   }
@@ -65,6 +68,7 @@ class LuaHost {
       runtimePath: val.runtimePath,
       luaModulesPath: val.luaModulesPath,
       luaDll: val.luaDll,
+      luaLib: val.luaLib || val.luaDll,
       luaDir: resolveLuaDir(),
     };
     this._cwdAnchor = process.cwd();
@@ -76,19 +80,17 @@ class LuaHost {
     this.api = this._loadLua();
     this.L = this.api.luaL_newstate();
     if (!this.L) {
-      throw new PobError('POB_BOOT_FAILED', 'Failed to allocate Lua state via lua51.dll.');
+      throw new PobError('POB_BOOT_FAILED', `Failed to allocate Lua state via ${this.config.luaLib}.`);
     }
   }
 
-  _loadLua() {
-    if (process.platform === 'win32') {
-      try {
-        const kernel32 = koffi.load('kernel32.dll');
-        const SetDllDirectoryW = kernel32.func('bool __stdcall SetDllDirectoryW(str16 lpPathName)');
-        SetDllDirectoryW(this.config.runtimePath);
-      } catch {
-        /* ignore if unavailable */
-      }
+  _loadWin32Lua() {
+    try {
+      const kernel32 = koffi.load('kernel32.dll');
+      const SetDllDirectoryW = kernel32.func('bool __stdcall SetDllDirectoryW(str16 lpPathName)');
+      SetDllDirectoryW(this.config.runtimePath);
+    } catch {
+      /* ignore if unavailable */
     }
 
     // Preload dependent DLLs from runtimePath so LuaJIT package.loadlib resolves them.
@@ -103,34 +105,59 @@ class LuaHost {
       }
     }
 
-    let lua;
     try {
-      lua = koffi.load(this.config.luaDll);
+      return koffi.load(this.config.luaDll);
     } catch (err) {
       throw new PobError('POB_BOOT_FAILED', `Failed to load lua51.dll: ${err?.message || err}`, {
         luaDll: this.config.luaDll,
       });
     }
+  }
 
+  _loadPosixLua() {
+    const candidates = resolveSystemLuaCandidates();
+    const errors = [];
+    for (const libName of candidates) {
+      try {
+        const lua = koffi.load(libName);
+        this.config.luaLib = libName;
+        this._loadedLibs.push(lua);
+        return lua;
+      } catch (err) {
+        errors.push(`${libName}: ${err?.message || err}`);
+      }
+    }
+    const hint =
+      process.platform === 'linux'
+        ? 'Install libluajit-5.1-2 (Debian/Ubuntu) or luajit (Arch/Fedora), or set POB2_LUA_LIB.'
+        : 'Install LuaJIT 5.1 or set POB2_LUA_LIB.';
+    throw new PobError('POB_BOOT_FAILED', `Failed to load system LuaJIT 5.1 library. ${hint}`, {
+      candidates,
+      errors,
+    });
+  }
+
+  _loadLua() {
+    const lua = IS_WIN32 ? this._loadWin32Lua() : this._loadPosixLua();
     const LuaCFunction = createLuaCFunctionProto();
     return {
       LuaCFunction,
-      luaL_newstate: lua.func('void* __cdecl luaL_newstate()'),
-      luaL_openlibs: lua.func('void __cdecl luaL_openlibs(void* L)'),
-      luaL_loadbuffer: lua.func('int __cdecl luaL_loadbuffer(void* L, const uint8_t* buff, size_t sz, const char* name)'),
-      luaL_loadstring: lua.func('int __cdecl luaL_loadstring(void* L, const char* s)'),
-      lua_pcall: lua.func('int __cdecl lua_pcall(void* L, int nargs, int nresults, int errfunc)'),
-      lua_tolstring_str: lua.func('const char* __cdecl lua_tolstring(void* L, int idx, void* len)'),
-      lua_tolstring_ptr: lua.func('void* __cdecl lua_tolstring(void* L, int idx, _Out_ size_t* len)'),
-      lua_pushlstring: lua.func('void __cdecl lua_pushlstring(void* L, const uint8_t* s, size_t len)'),
-      lua_pushstring: lua.func('void __cdecl lua_pushstring(void* L, const char* s)'),
-      lua_pushnil: lua.func('void __cdecl lua_pushnil(void* L)'),
-      lua_pushcclosure: lua.func('void __cdecl lua_pushcclosure(void* L, LuaCFunction* fn, int n)'),
-      lua_setfield: lua.func('void __cdecl lua_setfield(void* L, int idx, const char* k)'),
-      lua_getfield: lua.func('void __cdecl lua_getfield(void* L, int idx, const char* k)'),
-      lua_gettop: lua.func('int __cdecl lua_gettop(void* L)'),
-      lua_settop: lua.func('void __cdecl lua_settop(void* L, int idx)'),
-      lua_close: lua.func('void __cdecl lua_close(void* L)'),
+      luaL_newstate: lua.func(`void* ${CDECL}luaL_newstate()`),
+      luaL_openlibs: lua.func(`void ${CDECL}luaL_openlibs(void* L)`),
+      luaL_loadbuffer: lua.func(`int ${CDECL}luaL_loadbuffer(void* L, const uint8_t* buff, size_t sz, const char* name)`),
+      luaL_loadstring: lua.func(`int ${CDECL}luaL_loadstring(void* L, const char* s)`),
+      lua_pcall: lua.func(`int ${CDECL}lua_pcall(void* L, int nargs, int nresults, int errfunc)`),
+      lua_tolstring_str: lua.func(`const char* ${CDECL}lua_tolstring(void* L, int idx, void* len)`),
+      lua_tolstring_ptr: lua.func(`void* ${CDECL}lua_tolstring(void* L, int idx, _Out_ size_t* len)`),
+      lua_pushlstring: lua.func(`void ${CDECL}lua_pushlstring(void* L, const uint8_t* s, size_t len)`),
+      lua_pushstring: lua.func(`void ${CDECL}lua_pushstring(void* L, const char* s)`),
+      lua_pushnil: lua.func(`void ${CDECL}lua_pushnil(void* L)`),
+      lua_pushcclosure: lua.func(`void ${CDECL}lua_pushcclosure(void* L, LuaCFunction* fn, int n)`),
+      lua_setfield: lua.func(`void ${CDECL}lua_setfield(void* L, int idx, const char* k)`),
+      lua_getfield: lua.func(`void ${CDECL}lua_getfield(void* L, int idx, const char* k)`),
+      lua_gettop: lua.func(`int ${CDECL}lua_gettop(void* L)`),
+      lua_settop: lua.func(`void ${CDECL}lua_settop(void* L, int idx)`),
+      lua_close: lua.func(`void ${CDECL}lua_close(void* L)`),
     };
   }
 
@@ -292,15 +319,17 @@ class LuaHost {
     const bridge = toPosix(path.join(luaDir, 'bridge.lua'));
     const headlessWrapper = toPosix(path.join(luaDir, 'pob_headless_wrapper.lua'));
     const simplegraphicDef = toPosix(path.join(luaDir, 'pob_simplegraphic.def.lua'));
+    const utf8Fallback = toPosix(path.join(luaDir, 'utf8_fallback.lua'));
     const workerInit = toPosix(path.join(luaDir, 'worker_init.lua'));
 
     const prelude = [
       `POE2VALUE_BRIDGE = "${luaQuote(bridge)}"`,
       `POE2VALUE_HEADLESS_WRAPPER = "${luaQuote(headlessWrapper)}"`,
       `POE2VALUE_SIMPLEGRAPHIC_DEF = "${luaQuote(simplegraphicDef)}"`,
+      `POE2VALUE_UTF8_FALLBACK = "${luaQuote(utf8Fallback)}"`,
       `POE2VALUE_POB_PROGRAM = "${luaQuote(src)}"`,
       `package.path = table.concat({ "${luaQuote(src)}/?.lua", "${luaQuote(src)}/?/init.lua", "${luaQuote(luaModules)}/?.lua", "${luaQuote(luaModules)}/?/init.lua", package.path }, ";")`,
-      `package.cpath = table.concat({ "${luaQuote(runtime)}/?.dll", package.cpath }, ";")`,
+      `package.cpath = table.concat({ "${luaQuote(runtime)}/?.${C_EXT}", package.cpath }, ";")`,
       `arg = { [0] = "${luaQuote(workerInit)}" }`,
       `io.stdout:setvbuf("no")`,
       `io.stdout = io.stderr`,
